@@ -1,0 +1,7 @@
+/build/
+*.db
+*.db-*
+*.test
+*.out
+._*
+/sqlite
