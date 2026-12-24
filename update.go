@@ -719,6 +719,20 @@ func runUpdateFrom(t *Tx, tab, src *Table, p *updatePlan) (Result, error) {
 }
 
 func runUpdate(t *Tx, tab *Table, p *updatePlan) (Result, error) {
+	if t.updDepth >= len(t.updBufs) {
+		t.updBufs = append(t.updBufs, updateBuf{})
+	}
+	depth := t.updDepth
+	t.updDepth++
+	buf := &t.updBufs[depth]
+	buf.rows = buf.rows[:0]
+	buf.overflow = buf.overflow[:0]
+	res, err := runUpdateBody(t, tab, p, depth)
+	t.updDepth--
+	return res, err
+}
+
+func runUpdateBody(t *Tx, tab *Table, p *updatePlan, depth int) (Result, error) {
 	if err := checkWritable(tab); err != nil {
 		return Result{}, err
 	}
@@ -739,71 +753,44 @@ func runUpdate(t *Tx, tab *Table, p *updatePlan) (Result, error) {
 		ts[0].extra = append(ts[0].extra, c.placeholder)
 	}
 	t.updTS = ts
-	rows := t.updMatches[:0]
-	defer func() { t.updMatches = rows[:0] }()
-	scan := t.w.scanTable
+	buf := &t.updBufs[depth]
 	// A range that names one rowid can match at most one row, so its values are copied
 	// into a scratch slice the transaction reuses instead of one slice per statement.
 	single := false
-	if r, ok := p.rowidRange(tab); ok {
+	var r rowidRangeSpec
+	hasRange := false
+	if rr, ok := p.rowidRange(tab); ok {
+		r, hasRange = rr, true
 		if r.hasLo && r.hasHi && r.lo == r.hi && r.loInc && r.hiInc {
-			// A range that names one rowid matches at most one row, so the scan decodes
-			// it straight into the transaction's scratch row and nothing is copied.
 			single = true
-			scan = func(tab *Table, fn func(int64, []Value) error) error {
-				return t.w.scanTableRangeInto(tab, r, &t.updSingle, fn)
-			}
-		} else {
-			scan = func(tab *Table, fn func(int64, []Value) error) error {
-				return t.w.scanTableRange(tab, r, fn)
-			}
 		}
 	}
-	overflow := t.updOverflow[:0]
-	defer func() { t.updOverflow = overflow[:0] }()
-	if err := scan(tab, func(rowid int64, vals []Value) error {
-		if len(rows) >= updateRowMaterialiseLimit {
-			// Past the limit only the rowid is kept, and the row is read again when it
-			// is written, so a very large UPDATE does not hold one value slice per
-			// matched row.
-			overflow = append(overflow, rowid)
-			return nil
+	var err error
+	if single {
+		// A range that names one rowid matches at most one row. Read it directly into
+		// the transaction's scratch buffers instead of building a scan callback.
+		vals, ok, lerr := t.w.lookupRowidInto(tab, r.lo, &t.updSingle, &buf.payload)
+		if lerr != nil {
+			return Result{}, lerr
 		}
-		// One copy per matched row: the scan reuses its buffer, so the values
-		// must be kept, and the rowid alias and correlated values are written
-		// into that copy. A single-row range reuses the transaction's scratch row.
-		var keep []Value
-		if single && len(rows) == 0 {
-			// vals is already the scratch row.
-			keep = vals
+		if ok {
+			err = t.collectUpdateRow(depth, tab, p, ts, true, r.lo, vals)
+		}
+	} else {
+		collect := func(rowid int64, vals []Value) error {
+			return t.collectUpdateRow(depth, tab, p, ts, false, rowid, vals)
+		}
+		if hasRange {
+			err = t.w.scanTableRange(tab, r, collect)
 		} else {
-			keep = append([]Value(nil), vals...)
+			err = t.w.scanTable(tab, collect)
 		}
-		row := rowMatch{rowid: rowid, vals: keep}
-		if tab.RowidAlias >= 0 && tab.RowidAlias < len(row.vals) {
-			row.vals[tab.RowidAlias] = Int(rowid)
-		}
-		if len(p.corr) > 0 {
-			extra, err := t.evalCorr(p.corr, ts, row.vals)
-			if err != nil {
-				return err
-			}
-			row.vals = append(row.vals, extra...)
-		}
-		if p.where != nil {
-			ok, err := p.where.eval(rowid, row.vals)
-			if err != nil {
-				return err
-			}
-			if !truth(ok) {
-				return nil
-			}
-		}
-		rows = append(rows, row)
-		return nil
-	}); err != nil {
+	}
+	if err != nil {
 		return Result{}, err
 	}
+	rows := buf.rows
+	overflow := buf.overflow
 	var n int64
 	// One value slice serves every matched row: each is written before the next
 	// is built. It lives on the transaction, so a statement that runs many times does
@@ -812,60 +799,13 @@ func runUpdate(t *Tx, tab *Table, p *updatePlan) (Result, error) {
 		t.updVals = make([]Value, len(tab.Columns))
 	}
 	vals := t.updVals[:len(tab.Columns)]
-	applyRow := func(r rowMatch) error {
-		for i := range vals {
-			vals[i] = Null()
-		}
-		copy(vals, r.vals)
-		newRowid := r.rowid
-		for _, set := range p.sets {
-			var v Value
-			var err error
-			if set.def {
-				v = defaultValue(tab, set.idx)
-			} else {
-				v, err = set.expr.eval(r.rowid, r.vals)
-				if err != nil {
-					return err
-				}
-			}
-			switch {
-			case set.idx == -1 || set.idx == tab.RowidAlias:
-				if v.Kind != KindInt {
-					return fmt.Errorf("%w: rowid must be an integer", ErrConstraint)
-				}
-				newRowid = v.Int
-				if set.idx == tab.RowidAlias {
-					vals[set.idx] = Null()
-				}
-			default:
-				vals[set.idx] = v
-			}
-		}
-		if p.mode != "" {
-			err := t.preflightUpdate(tab, r.rowid, newRowid, vals)
-			if err != nil {
-				switch p.mode {
-				case "IGNORE":
-					return nil
-				case "REPLACE":
-					if err := t.replaceUpdateConflicts(tab, r.rowid, newRowid, vals); err != nil {
-						return err
-					}
-				default:
-					return err
-				}
-			}
-		}
-		if err := t.updateRowKnown(tab.Name, r.rowid, newRowid, vals, r.vals); err != nil {
-			return err
-		}
-		n++
-		return nil
-	}
 	for _, r := range rows {
-		if err := applyRow(r); err != nil {
+		applied, err := t.applyUpdateRow(tab, p, vals, r)
+		if err != nil {
 			return Result{RowsAffected: n}, err
+		}
+		if applied {
+			n++
 		}
 	}
 	// The rows past the materialise limit are read back one at a time. The WHERE
@@ -899,11 +839,110 @@ func runUpdate(t *Tx, tab *Table, p *updatePlan) (Result, error) {
 				continue
 			}
 		}
-		if err := applyRow(r); err != nil {
+		applied, err := t.applyUpdateRow(tab, p, vals, r)
+		if err != nil {
 			return Result{RowsAffected: n}, err
+		}
+		if applied {
+			n++
 		}
 	}
 	return Result{RowsAffected: n}, nil
+}
+
+// collectUpdateRow adds one scanned row to the statement's match buffer,
+// applying the WHERE and correlated expressions while the scan's row buffer is
+// still valid.
+func (t *Tx) collectUpdateRow(depth int, tab *Table, p *updatePlan, ts []joinTable, single bool, rowid int64, vals []Value) error {
+	b := &t.updBufs[depth]
+	if len(b.rows) >= updateRowMaterialiseLimit {
+		// Past the limit only the rowid is kept, and the row is read again when it
+		// is written, so a very large UPDATE does not hold one value slice per
+		// matched row.
+		b.overflow = append(b.overflow, rowid)
+		return nil
+	}
+	var keep []Value
+	if single && len(b.rows) == 0 {
+		keep = vals
+	} else {
+		keep = append([]Value(nil), vals...)
+	}
+	row := rowMatch{rowid: rowid, vals: keep}
+	if tab.RowidAlias >= 0 && tab.RowidAlias < len(row.vals) {
+		row.vals[tab.RowidAlias] = Int(rowid)
+	}
+	if len(p.corr) > 0 {
+		extra, err := t.evalCorr(p.corr, ts, row.vals)
+		if err != nil {
+			return err
+		}
+		row.vals = append(row.vals, extra...)
+	}
+	if p.where != nil {
+		ok, err := p.where.eval(rowid, row.vals)
+		if err != nil {
+			return err
+		}
+		if !truth(ok) {
+			return nil
+		}
+	}
+	b.rows = append(b.rows, row)
+	return nil
+}
+
+// applyUpdateRow evaluates the SET list for one matched row and writes it. It
+// reports false when an OR IGNORE conflict skipped the row.
+func (t *Tx) applyUpdateRow(tab *Table, p *updatePlan, vals []Value, r rowMatch) (bool, error) {
+	for i := range vals {
+		vals[i] = Null()
+	}
+	copy(vals, r.vals)
+	newRowid := r.rowid
+	for _, set := range p.sets {
+		var v Value
+		var err error
+		if set.def {
+			v = defaultValue(tab, set.idx)
+		} else {
+			v, err = set.expr.eval(r.rowid, r.vals)
+			if err != nil {
+				return false, err
+			}
+		}
+		switch {
+		case set.idx == -1 || set.idx == tab.RowidAlias:
+			if v.Kind != KindInt {
+				return false, fmt.Errorf("%w: rowid must be an integer", ErrConstraint)
+			}
+			newRowid = v.Int
+			if set.idx == tab.RowidAlias {
+				vals[set.idx] = Null()
+			}
+		default:
+			vals[set.idx] = v
+		}
+	}
+	if p.mode != "" {
+		err := t.preflightUpdate(tab, r.rowid, newRowid, vals)
+		if err != nil {
+			switch p.mode {
+			case "IGNORE":
+				return false, nil
+			case "REPLACE":
+				if err := t.replaceUpdateConflicts(tab, r.rowid, newRowid, vals); err != nil {
+					return false, err
+				}
+			default:
+				return false, err
+			}
+		}
+	}
+	if err := t.updateRowKnown(tab.Name, r.rowid, newRowid, vals, r.vals); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func runDeleteWithoutRowid(t *Tx, tab *Table, p *deletePlan) (Result, error) {

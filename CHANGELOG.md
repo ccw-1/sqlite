@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.1.1
+
+### Correctness
+
+- WAL recovery now stops at the last complete commit. Trailing valid frames from
+  an uncommitted transaction are discarded by the next writer instead of being
+  rolled into its commit. A corrupt tail frame no longer advances the checksum
+  chain saved in the WAL sidecar. The sidecar version is 2.
+- Malformed interior table and index cells now return corruption errors instead
+  of panicking on a short child pointer read.
+
+### Performance
+
+- Rowid seeks reuse an exact cursor hit, which speeds ascending rowid joins.
+- Point UPDATE statements read directly into reusable transaction buffers and
+  avoid per-statement scan and apply closures. Nested UPDATE statements from
+  triggers get separate match buffers.
+- Index seeks decode records into a reusable buffer, read local payloads in
+  place and preallocate the cursor frame stack.
+- Raw scan point queries start with small value and byte chunks instead of
+  allocating a full 4096-value block and a 64 KiB arena chunk for one row.
+
+### Verification
+
+- Added WAL tail recovery tests for trailing uncommitted frames and a bad tail
+  checksum.
+- The full package suite and race suite pass against the local SQLite oracle.
+  `go vet`, `gofmt` and the Windows amd64 build check pass. The full package
+  suite also passes on z/OS (pok56, Go 1.27.5) against SQLite 3.48.
+
 ## 0.1.0
 
 First release of the pure Go SQLite engine.

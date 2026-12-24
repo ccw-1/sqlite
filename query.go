@@ -1432,7 +1432,13 @@ func (a *byteArena) copyOf(b []byte) []byte {
 		return nil
 	}
 	if len(a.cur) < n {
-		size := 64 << 10
+		// Start with a small chunk so a point query does not allocate 64 KiB for one
+		// value. Later chunks stay large so a full scan does not pay an allocation
+		// per row.
+		size := 256
+		if len(a.chunks) > 0 {
+			size = 64 << 10
+		}
 		if n > size {
 			size = n
 		}
@@ -1705,6 +1711,7 @@ func (db *DB) queryRawScan(q *selectQuery, tab *Table) (*Rows, error) {
 		materialize := proj != nil && len(items) == 1
 		var data [][]Value
 		var dataVals []Value
+		dataChunk := 64
 		var projVals, projExprs, projOut []Value
 		emitted := 0
 		for {
@@ -1749,7 +1756,13 @@ func (db *DB) queryRawScan(q *selectQuery, tab *Table) (*Rows, error) {
 				return nil, err
 			}
 			if len(dataVals) < len(projected) {
-				size := 4096
+				// The first chunk stays small so a point query does not allocate a
+				// 4096-value block (about 192 KB) for one row. Later chunks use the large
+				// size so a full scan keeps its low allocation count.
+				size := dataChunk
+				if size < 4096 {
+					dataChunk = 4096
+				}
 				if len(projected) > size {
 					size = len(projected)
 				}

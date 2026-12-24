@@ -17,7 +17,7 @@ import (
 
 const (
 	walIdxMagic   = "ZGWALIX1"
-	walIdxVersion = 1
+	walIdxVersion = 2
 	walIdxHdrSize = 8 + 4 + 4 + 8 + 8 + 4 + 4 + 4 + 4
 )
 
@@ -76,6 +76,9 @@ func readWALIndexFile(path string, pageSize int, salt [8]byte, size int64) (walI
 	}
 	st.parsedEnd = int64(binary.BigEndian.Uint64(raw[24:32]))
 	if st.parsedEnd < walHeaderSize || st.parsedEnd > size {
+		return st, false
+	}
+	if (st.parsedEnd-walHeaderSize)%int64(walFrameHdr+pageSize) != 0 {
 		return st, false
 	}
 	st.s1 = binary.BigEndian.Uint32(raw[32:36])

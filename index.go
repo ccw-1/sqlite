@@ -22,6 +22,8 @@ type indexCursor struct {
 	desc   []bool
 	coll   []string
 	rev    bool
+	// valBuf decodes seek keys without allocating on every binary-search probe.
+	valBuf []Value
 }
 
 type indexFrame struct {
@@ -49,7 +51,7 @@ func (db *DB) NewIndexCursor(root uint32) (*indexCursor, error) {
 	if int(root) > db.filePages {
 		return nil, corruptf("root page %d outside a %d page file", root, db.filePages)
 	}
-	return &indexCursor{db: db, root: root}, nil
+	return &indexCursor{db: db, root: root, frames: make([]indexFrame, 0, 4)}, nil
 }
 
 // NewIndexCursorForIndex prepares a cursor with the index's column order and
@@ -137,6 +139,10 @@ func (c *indexCursor) Next() ([]byte, error) {
 				if err != nil {
 					c.err = err
 					return nil, err
+				}
+				if off+4 > len(f.page) {
+					c.err = corruptf("interior index cell at %d is truncated", off)
+					return nil, c.err
 				}
 				child = binary.BigEndian.Uint32(f.page[off:])
 				f.key = true
@@ -246,6 +252,10 @@ func (c *indexCursor) nextReverse() ([]byte, error) {
 					c.err = err
 					return nil, err
 				}
+				if off+4 > len(f.page) {
+					c.err = corruptf("interior index cell at %d is truncated", off)
+					return nil, c.err
+				}
 				child = binary.BigEndian.Uint32(f.page[off:])
 			}
 			f.revState = s + 1
@@ -307,15 +317,19 @@ func (db *DB) decodeIndexPayload(page []byte, off int, typ pageType) ([]byte, er
 	if body+local > len(page) {
 		return nil, corruptf("cell at %d: %d local bytes run past the page", off, local)
 	}
+	if local == plen {
+		// The payload lives entirely on an immutable cached page, so the decoder can
+		// read it in place. This is the common case for index entries and avoids an
+		// allocation on every lookup and seek probe.
+		return page[body : body+local], nil
+	}
 	out := make([]byte, plen)
 	copy(out, page[body:body+local])
-	if local < plen {
-		if body+local+4 > len(page) {
-			return nil, corruptf("cell at %d: overflow pointer runs past the page", off)
-		}
-		if err := db.readOverflow(page[body+local:], out[local:]); err != nil {
-			return nil, err
-		}
+	if body+local+4 > len(page) {
+		return nil, corruptf("cell at %d: overflow pointer runs past the page", off)
+	}
+	if err := db.readOverflow(page[body+local:], out[local:]); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -344,10 +358,37 @@ func (c *indexCursor) SeekPrefixReverse(prefix []Value) error {
 // compareSeekKey compares a key with the seek prefix: a reverse seek compares the
 // prefix columns only, so every key that starts with the prefix counts as equal.
 func (c *indexCursor) compareSeekKey(payload []byte, prefix []Value, reverse bool) (int, error) {
-	if reverse {
-		return compareIndexPrefixOnly(payload, prefix, c.desc, c.coll)
+	vals, err := DecodeRecordInto(c.valBuf[:0], payload)
+	if err != nil {
+		return 0, err
 	}
-	return compareIndexPrefixOrder(payload, prefix, c.desc, c.coll)
+	c.valBuf = vals
+	n := len(prefix)
+	if len(vals) < n {
+		n = len(vals)
+	}
+	for i := 0; i < n; i++ {
+		cmp := compareIndexValue(vals[i], prefix[i], collAt(c.coll, i))
+		if descAt(c.desc, i) {
+			cmp = -cmp
+		}
+		if cmp != 0 {
+			return cmp, nil
+		}
+	}
+	if reverse {
+		if len(vals) < len(prefix) {
+			return -1, nil
+		}
+		return 0, nil
+	}
+	switch {
+	case len(vals) < len(prefix):
+		return -1, nil
+	case len(vals) > len(prefix):
+		return 1, nil
+	}
+	return 0, nil
 }
 
 func (c *indexCursor) seekNode(pgno uint32, prefix []Value, reverse bool) error {
@@ -390,6 +431,9 @@ func (c *indexCursor) seekNode(pgno uint32, prefix []Value, reverse bool) error 
 			off, err := cellOffset(f.page, f.ph, lo)
 			if err != nil {
 				return err
+			}
+			if off+4 > len(f.page) {
+				return corruptf("interior index cell at %d is truncated", off)
 			}
 			child := binary.BigEndian.Uint32(f.page[off:])
 			f.cell = lo

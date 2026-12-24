@@ -21,10 +21,13 @@ are SQLite files, with a Go implementation that also runs on z/OS.
 
 ## Release status
 
-Version **0.1.0** is the first release. The engine opens and writes SQLite
-3.54.1 files, runs the common SQL surface, and passes the package suite, race
-suite, vet, gofmt and the z/OS and Windows builds. Compatibility tests compare
-results with the SQLite shell when it is available.
+Version **0.1.1** is the current release. It fixes WAL tail recovery and
+corrupt interior cell bounds, and improves point query, rowid join and UPDATE
+performance. Version 0.1.0 was the first release. The engine opens and writes
+SQLite 3.54.1 files, runs the common SQL surface, and passes the package and
+race suites, vet, gofmt and the Windows build. The package suite also passes on
+z/OS against SQLite 3.48. Compatibility tests compare results with the SQLite
+shell when it is available.
 
 - [CHANGELOG.md](CHANGELOG.md): release contents.
 - [DESIGN.md](DESIGN.md): format, transaction, cache and performance decisions.

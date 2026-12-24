@@ -417,8 +417,9 @@ func (db *DB) scanIndexPlan(q *selectQuery, tab *Table, plan *indexPlan) ([]inde
 	if len(plan.points) > 0 {
 		// One seek per IN value; a range would read everything between them.
 		var out []indexRow
+		seek := make([]Value, 0, len(plan.prefix)+1)
 		for _, point := range plan.points {
-			seek := append(append([]Value(nil), plan.prefix...), point)
+			seek = append(append(seek[:0], plan.prefix...), point)
 			seekErr := cur.SeekPrefix(seek)
 			if plan.reverse {
 				seekErr = cur.SeekPrefixReverse(seek)
@@ -434,9 +435,9 @@ func (db *DB) scanIndexPlan(q *selectQuery, tab *Table, plan *indexPlan) ([]inde
 		}
 		return out, nil
 	}
-	seek := append([]Value(nil), plan.prefix...)
+	seek := plan.prefix
 	if plan.rangeCol >= 0 && plan.lo != nil {
-		seek = append(seek, *plan.lo)
+		seek = append(append([]Value(nil), plan.prefix...), *plan.lo)
 	}
 	if len(seek) > 0 {
 		if plan.reverse {
@@ -456,6 +457,7 @@ func (db *DB) scanIndexPlan(q *selectQuery, tab *Table, plan *indexPlan) ([]inde
 // seek.
 func (db *DB) collectIndexRows(q *selectQuery, tab *Table, plan *indexPlan, cur *indexCursor, stopCol int, stop *Value) ([]indexRow, error) {
 	var rows []indexRow
+	var valBuf []Value
 	for {
 		payload, err := cur.Next()
 		if err == io.EOF {
@@ -464,10 +466,11 @@ func (db *DB) collectIndexRows(q *selectQuery, tab *Table, plan *indexPlan, cur 
 		if err != nil {
 			return nil, err
 		}
-		vals, err := DecodeRecord(payload)
+		vals, err := DecodeRecordInto(valBuf, payload)
 		if err != nil {
 			return nil, err
 		}
+		valBuf = vals[:0]
 		if len(vals) < 2 {
 			return nil, corruptf("index entry has %d values", len(vals))
 		}
