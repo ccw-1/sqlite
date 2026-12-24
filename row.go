@@ -70,6 +70,9 @@ func (db *DB) getStoredRow(tab *Table, rowid int64) ([]Value, bool, error) {
 				if err != nil {
 					return nil, false, err
 				}
+				if off+4 > len(page) {
+					return nil, false, corruptf("page %d: truncated interior cell", pgno)
+				}
 				pgno = binary.BigEndian.Uint32(page[off:])
 			} else {
 				pgno = ph.rightChild

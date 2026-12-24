@@ -183,14 +183,20 @@ func readWAL(path string, pageSize int) (*walLog, bool, error) {
 	frame := make([]byte, walFrameHdr+sz)
 	size := st.Size()
 	startOff := int64(walHeaderSize)
-	validEnd := int64(walHeaderSize)
+	// commitEnd and commitS1/commitS2 describe the last complete commit, not the end of the last
+	// valid frame. Frames after it belong to a transaction that never committed; the next writer
+	// truncates them away, and the checksum chain must be saved at the commit boundary so an
+	// incremental sidecar read starts from the right state.
+	commitEnd := int64(walHeaderSize)
+	commitS1, commitS2 := s1, s2
 	if st, ok := readWALIndexFile(path, sz, salt, size); ok {
 		for k, v := range st.pages {
 			w.pages[k] = v
 		}
 		startOff = st.parsedEnd
-		validEnd = st.parsedEnd
+		commitEnd = st.parsedEnd
 		s1, s2 = st.s1, st.s2
+		commitS1, commitS2 = s1, s2
 		w.nPage = st.nPage
 	}
 	for off := startOff; off+int64(len(frame)) <= size; off += int64(len(frame)) {
@@ -203,12 +209,14 @@ func readWAL(path string, pageSize int) (*walLog, bool, error) {
 		if pgno == 0 || string(frame[8:16]) != string(salt[:]) {
 			break
 		}
-		s1, s2 = walChecksum(big, frame[0:8], s1, s2)
-		s1, s2 = walChecksum(big, frame[walFrameHdr:], s1, s2)
-		if s1 != binary.BigEndian.Uint32(frame[16:20]) || s2 != binary.BigEndian.Uint32(frame[20:24]) {
+		// Keep the running checksum in locals until this frame validates. A corrupt or torn
+		// frame must not advance the chain that the sidecar records for the last commit.
+		ns1, ns2 := walChecksum(big, frame[0:8], s1, s2)
+		ns1, ns2 = walChecksum(big, frame[walFrameHdr:], ns1, ns2)
+		if ns1 != binary.BigEndian.Uint32(frame[16:20]) || ns2 != binary.BigEndian.Uint32(frame[20:24]) {
 			break
 		}
-		validEnd = off + int64(len(frame))
+		s1, s2 = ns1, ns2
 		pending[pgno] = off + walFrameHdr
 		if nTruncate != 0 {
 			for k, v := range pending {
@@ -216,6 +224,8 @@ func readWAL(path string, pageSize int) (*walLog, bool, error) {
 			}
 			pending = make(map[uint32]int64)
 			w.nPage = nTruncate
+			commitEnd = off + int64(len(frame))
+			commitS1, commitS2 = s1, s2
 		}
 	}
 	if w.nPage == 0 {
@@ -223,11 +233,9 @@ func readWAL(path string, pageSize int) (*walLog, bool, error) {
 		f.Close()
 		return nil, true, nil
 	}
-	w.end = validEnd
-	w.s1, w.s2 = s1, s2
-	if validEnd > walHeaderSize || w.nPage > 0 {
-		writeWALIndexFile(path, walIdxState{parsedEnd: validEnd, s1: s1, s2: s2, nPage: w.nPage, pages: w.pages}, sz, salt)
-	}
+	w.end = commitEnd
+	w.s1, w.s2 = commitS1, commitS2
+	writeWALIndexFile(path, walIdxState{parsedEnd: commitEnd, s1: commitS1, s2: commitS2, nPage: w.nPage, pages: w.pages}, sz, salt)
 	pages := make(map[uint32]int64, len(w.pages))
 	for k, v := range w.pages {
 		pages[k] = v

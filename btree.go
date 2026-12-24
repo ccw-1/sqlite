@@ -449,6 +449,11 @@ func (c *TableCursor) SeekRowid(rowid int64) error {
 				c.err = err
 				return err
 			}
+			if key == rowid {
+				// The cursor already points at the requested cell. This is the common case for an
+				// ascending rowid join, where Next advanced to the next key before the next seek.
+				return nil
+			}
 			if key < rowid {
 				if idx, ok, err := leafSeekForward(f.page, f.ph, f.idx, rowid); err != nil {
 					c.err = err

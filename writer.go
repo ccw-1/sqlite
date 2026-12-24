@@ -82,12 +82,23 @@ type Tx struct {
 	// allocate the row it normalises and a trigger's insert cannot clobber the
 	// values the outer statement is still using.
 	rowValBufs [][]Value
-	updMatches []rowMatch
+	// updBufs is a stack of UPDATE match buffers, one per nested statement. A
+	// trigger fired by an UPDATE can run another UPDATE, and each level needs its
+	// own rows and overflow list.
+	updBufs  []updateBuf
+	updDepth int
 	// updSingle is the scratch row of an UPDATE whose range names one rowid.
 	updSingle []Value
-	// updOverflow holds the rowids of a large UPDATE's rows past the value limit.
-	updOverflow []int64
-	updTS       []joinTable
+	updTS     []joinTable
+}
+
+// updateBuf holds the rows matched by one UPDATE statement. It lives on the
+// transaction so a prepared point UPDATE reuses the same backing array for
+// every execution.
+type updateBuf struct {
+	rows     []rowMatch
+	overflow []int64
+	payload  []byte
 }
 
 // rowValueBuffer returns n values of scratch for an insert at the given trigger
@@ -3829,6 +3840,89 @@ func (w *writeTx) freeLeafOverflow(raw []byte) error {
 	return nil
 }
 
+// decodeTxLeafCellInto is decodeTxLeafCell writing the payload into dst's
+// backing array when it is large enough, so a point statement can reuse one
+// payload buffer instead of allocating for every execution.
+func (w *writeTx) decodeTxLeafCellInto(raw []byte, dst []byte) (int64, []byte, []byte, error) {
+	plen, n1, ok := decodeVarint(raw)
+	if !ok {
+		return 0, nil, dst, corruptf("table cell: bad payload length")
+	}
+	rowid, n2, ok := decodeVarint(raw[n1:])
+	if !ok {
+		return 0, nil, dst, corruptf("table cell: bad rowid")
+	}
+	if plen > 1<<30-1 {
+		return 0, nil, dst, corruptf("table cell: payload length %d is too large", plen)
+	}
+	local := w.db.localPayloadSize(int(plen), true)
+	body := n1 + n2
+	if body+local > len(raw) {
+		return 0, nil, dst, corruptf("table cell: local payload runs past cell")
+	}
+	var out []byte
+	if cap(dst) >= int(plen) {
+		out = dst[:int(plen)]
+	} else {
+		out = make([]byte, int(plen))
+	}
+	copy(out, raw[body:body+local])
+	if local < int(plen) {
+		if body+local+4 > len(raw) {
+			return 0, nil, dst, corruptf("table cell: truncated overflow pointer")
+		}
+		first := binary.BigEndian.Uint32(raw[body+local:])
+		if err := w.readTxOverflow(first, out[local:]); err != nil {
+			return 0, nil, dst, err
+		}
+	}
+	return int64(rowid), out, out, nil
+}
+
+// lookupRowidInto reads one row by rowid from the transaction's pages,
+// reusing valBuf and payloadBuf. It is the single-row fast path for UPDATE
+// WHERE rowid=?, which avoids building a scan callback on every execution.
+func (w *writeTx) lookupRowidInto(tab *Table, rowid int64, valBuf *[]Value, payloadBuf *[]byte) ([]Value, bool, error) {
+	if tab.RootPage == 0 {
+		return nil, false, nil
+	}
+	pgno := tab.RootPage
+	for depth := 0; depth < maxBtreeDepth; depth++ {
+		p, err := w.loadPage(pgno)
+		if err != nil {
+			return nil, false, err
+		}
+		i := sort.Search(len(p.cells), func(i int) bool { return p.cells[i].key >= rowid })
+		if p.typ == pageInteriorTable {
+			if i < len(p.cells) {
+				pgno = p.cells[i].left
+			} else {
+				pgno = p.right
+			}
+			continue
+		}
+		if i >= len(p.cells) || p.cells[i].key != rowid {
+			return nil, false, nil
+		}
+		_, payload, next, err := w.decodeTxLeafCellInto(p.cells[i].raw, *payloadBuf)
+		if err != nil {
+			return nil, false, err
+		}
+		*payloadBuf = next
+		stored, err := DecodeRecordInto(*valBuf, payload)
+		if err != nil {
+			return nil, false, err
+		}
+		*valBuf = stored
+		vals, err := tableValuesFromStored(tab, rowid, stored)
+		if err != nil {
+			return nil, false, err
+		}
+		return vals, true, nil
+	}
+	return nil, false, corruptf("table rooted at page %d is too deep", tab.RootPage)
+}
+
 // getRow reads a row in declared column order with generated columns computed.
 func (w *writeTx) getRow(tab *Table, rowid int64) ([]Value, bool, error) {
 	vals, ok, err := w.getStoredRow(tab.RootPage, rowid)
@@ -4058,63 +4152,66 @@ func (w *writeTx) scanTableRangeInto(t *Table, r rowidRangeSpec, buf *[]Value, f
 	if t.RootPage == 0 || r.empty() {
 		return nil
 	}
-	var walk func(pgno uint32) error
-	walk = func(pgno uint32) error {
-		p, err := w.loadPage(pgno)
+	return w.scanTableRangeWalk(t.RootPage, t, r, buf, fn)
+}
+
+// scanTableRangeWalk is the recursive helper for scanTableRangeInto. Keeping it a
+// method rather than a closure avoids allocating the closure environment on every
+// statement, which was a large part of a point UPDATE's cost.
+func (w *writeTx) scanTableRangeWalk(pgno uint32, t *Table, r rowidRangeSpec, buf *[]Value, fn func(rowid int64, vals []Value) error) error {
+	p, err := w.loadPage(pgno)
+	if err != nil {
+		return err
+	}
+	if p.typ == pageInteriorTable {
+		for i, c := range p.cells {
+			// The left child of cell i holds keys up to and including
+			// c.key. Once a previous key reaches the upper bound, this
+			// child and every later one start above the range.
+			if r.hasHi && i > 0 && p.cells[i-1].key >= r.hi {
+				return nil
+			}
+			if r.hasLo && c.key < r.lo {
+				continue
+			}
+			if err := w.scanTableRangeWalk(c.left, t, r, buf, fn); err != nil {
+				return err
+			}
+		}
+		if r.hasHi && len(p.cells) > 0 && p.cells[len(p.cells)-1].key >= r.hi {
+			return nil
+		}
+		return w.scanTableRangeWalk(p.right, t, r, buf, fn)
+	}
+	for _, c := range p.cells {
+		if r.hasLo && (c.key < r.lo || c.key == r.lo && !r.loInc) {
+			continue
+		}
+		if r.hasHi && (c.key > r.hi || c.key == r.hi && !r.hiInc) {
+			return nil
+		}
+		rowid, payload, err := w.decodeTxLeafCell(c.raw)
 		if err != nil {
 			return err
 		}
-		if p.typ == pageInteriorTable {
-			for i, c := range p.cells {
-				// The left child of cell i holds keys up to and including
-				// c.key. Once a previous key reaches the upper bound, this
-				// child and every later one start above the range.
-				if r.hasHi && i > 0 && p.cells[i-1].key >= r.hi {
-					return nil
-				}
-				if r.hasLo && c.key < r.lo {
-					continue
-				}
-				if err := walk(c.left); err != nil {
-					return err
-				}
+		var stored []Value
+		if buf != nil {
+			if stored, err = DecodeRecordInto(*buf, payload); err != nil {
+				return err
 			}
-			if r.hasHi && len(p.cells) > 0 && p.cells[len(p.cells)-1].key >= r.hi {
-				return nil
-			}
-			return walk(p.right)
+			*buf = stored
+		} else if stored, err = DecodeRecord(payload); err != nil {
+			return err
 		}
-		for _, c := range p.cells {
-			if r.hasLo && (c.key < r.lo || c.key == r.lo && !r.loInc) {
-				continue
-			}
-			if r.hasHi && (c.key > r.hi || c.key == r.hi && !r.hiInc) {
-				return nil
-			}
-			rowid, payload, err := w.decodeTxLeafCell(c.raw)
-			if err != nil {
-				return err
-			}
-			var stored []Value
-			if buf != nil {
-				if stored, err = DecodeRecordInto(*buf, payload); err != nil {
-					return err
-				}
-				*buf = stored
-			} else if stored, err = DecodeRecord(payload); err != nil {
-				return err
-			}
-			vals, err := tableValuesFromStored(t, rowid, stored)
-			if err != nil {
-				return err
-			}
-			if err := fn(rowid, vals); err != nil {
-				return err
-			}
+		vals, err := tableValuesFromStored(t, rowid, stored)
+		if err != nil {
+			return err
 		}
-		return nil
+		if err := fn(rowid, vals); err != nil {
+			return err
+		}
 	}
-	return walk(t.RootPage)
+	return nil
 }
 
 // leafCellOverflows reports whether a table leaf cell spills its payload into

@@ -32,6 +32,31 @@ BenchmarkInsertMany-16     5    70542585 ns/op  12547713 B/op 122443 allocs  (20
 journal write and fsync. `BenchmarkScan` walks a 20000 row table through the
 public scan API.
 
+## Review pass 2026-12-23
+
+Same-run A/B comparison on Linux/amd64, AMD Ryzen 7 5800H, with
+`TMPDIR=/dev/shm`, `-benchtime=2s -count=2`, before v0.1.0 `85a5c53` and
+after the v0.1.1 changes:
+
+| Benchmark | Before | After | Change |
+|---|---:|---:|---|
+| `RowidLookup` | 43.8 us, 268 KB, 66 allocs | 11.6 us, 10 KB, 65 allocs | 3.7x faster, 26x less memory |
+| `JoinRowid` | 6.22 ms | 2.79 ms | 2.2x faster |
+| `UpdateRowid` | 27.9 ms, 11.5 MB, 103711 allocs | 19.4 ms, 8.5 MB, 23715 allocs | 1.4x faster, 4.4x fewer allocs |
+| `LookupAutocommit` | 11.3 us, 10.4 KB, 83 allocs | 9.2 us, 5.0 KB, 53 allocs | 1.23x faster, 2x less memory |
+| `Scan` | 604 us | 610 us | unchanged |
+
+The point lookup gain comes from keeping the first raw-scan value and byte chunks
+small instead of allocating 4096 values and 64 KiB for one row. The rowid join
+now returns immediately when `SeekRowid` lands on the requested cell already.
+Point updates read straight into reusable transaction buffers and no longer
+build per-statement scan and apply closures. Index seeks reuse their decode
+buffers and read local payloads in place.
+
+The comparison with C below predates this review pass for the lookup, update and
+join rows. Rerun `scripts/benchcmp.sh` to refresh those ratios on the current
+host.
+
 ## z/OS baseline
 
 z/OS 03.01.00 on ZOSCAN56, Go 1.27.4 `zos/s390x`, 200 ms per benchmark, one
