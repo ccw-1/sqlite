@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+### Correctness
+
+- Rollback journals this package writes now carry SQLite's per-record checksum with a
+  random seed. The old form, with no checksum, could not be rolled back by the C library
+  after a crash. The reader still accepts the old form.
+- Hot journal replay stops at a record whose checksum fails and keeps the pages restored
+  before it, instead of refusing to open the database. It also replays every journal
+  segment, and no longer rejects a journal of more than 2^20 records.
+- Closing one handle no longer drops the file locks another handle on the same path holds.
+  POSIX record locks belong to the process, so the close of the descriptor now waits until
+  no lock is held. Streams take their wal-index read mark through the path's one descriptor
+  for the same reason.
+- `OpenReadOnly` and `Snapshot` no longer open the file read-write first and drop that
+  descriptor without closing it. When the garbage collector finalized the leaked
+  descriptor, the process lost every lock it held on the file.
+- A journal no longer outlives the commit that wrote it when the database is in WAL mode,
+  which covers the tail trim after a checkpoint, and when the mode leaves WAL. The next
+  open replayed such a journal over a newer page 1.
+- The last handle on a path now closes the wal-index descriptor.
+- `database/sql` no longer overwrites a zero-byte database file whose rows are in its
+  write-ahead log.
+- `PRAGMA cell_size_check=ON` reads interior pages' cell pointers after the 12-byte header.
+- A directory fsync that fails now reports the error instead of being dropped. Only
+  `EINVAL` and `ENOTSUP`, which mean the file system cannot sync a directory, are ignored.
+- Reading a write-ahead log returns an I/O error instead of treating it as the end of the
+  log, which silently dropped committed transactions.
+- A `database/sql` statement, `Begin` or `BeginTx` that waits behind an open transaction on
+  another pooled connection now gives up when its context is done.
+- `PRAGMA soft_heap_limit` and `hard_heap_limit` set the runtime's process-wide memory
+  limit. The limit now ends with the handle that set it, and the lowest limit of the open
+  handles applies.
+
+### Performance
+
+- Publishing the wal-index no longer calls fsync twice per commit. The C library does not
+  sync the region either, because recovery rebuilds it. A WAL commit on a handle that
+  publishes the region took 50 ms on the test machine against 0.6 ms without the syncs.
+
 ## 0.1.1
 
 ### Correctness

@@ -120,13 +120,13 @@ func (db *DB) publishWALIndexToFile(f *os.File) {
 	if _, err := f.WriteAt(region[48:96], 48); err != nil {
 		return
 	}
-	if err := f.Sync(); err != nil {
-		return
-	}
+	// The barrier between the two header copies is the order of these write calls: the
+	// region is a shared page cache view, so a reader sees them in the order they were
+	// issued. The C library does not sync the wal-index at all, because recovery rebuilds
+	// it from the log, and an fsync here cost two disk flushes per commit.
 	if _, err := f.WriteAt(region[0:48], 0); err != nil {
 		return
 	}
-	_ = f.Sync()
 }
 
 // publishEmptyWALIndex updates the region after a checkpoint truncated the log, keeping the same

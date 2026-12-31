@@ -2,7 +2,6 @@ package sqlite
 
 import (
 	"io"
-	"os"
 	"strings"
 )
 
@@ -22,7 +21,10 @@ type rowStream struct {
 	// checkpointer in another process cannot backfill or remove the frames the stream
 	// still reads. It is nil when there is no usable region.
 	shmMark *shmReadMark
-	shmFile *os.File
+	// shmLock owns the descriptor behind shmMark. The mark goes through the path's one
+	// wal-index descriptor: closing a second descriptor would drop the record locks the
+	// process holds through the first, including a writer's.
+	shmLock *pathLock
 	items   []qexpr
 	buf     []Value
 	out     []Value
@@ -154,17 +156,14 @@ func (st *rowStream) finish() {
 	st.done = true
 	st.buf = nil
 	st.out = nil
+	if st.shmMark != nil {
+		st.shmLock.releaseSHMRead(st.shmMark)
+		st.shmMark = nil
+		st.shmLock = nil
+	}
 	if st.unlock != nil {
 		st.unlock()
 		st.unlock = nil
-	}
-	if st.shmMark != nil {
-		_ = st.shmMark.release()
-		st.shmMark = nil
-	}
-	if st.shmFile != nil {
-		_ = st.shmFile.Close()
-		st.shmFile = nil
 	}
 }
 
@@ -266,20 +265,11 @@ func (db *DB) streamSnapshot(query string, args []any) (*Rows, bool) {
 	// the life of the stream stops a checkpointer in another process from removing the frames
 	// this stream still reads. A missing or unusable region leaves the stream on the existing
 	// file-stamp protection.
-	if rd.wal != nil {
-		if f, err := os.OpenFile(db.path+"-shm", os.O_RDWR, 0); err == nil {
-			if mark, err := acquireSHMReadMark(f); err == nil {
-				frames := uint32((rd.wal.end - 32) / int64(24+rd.pageSize))
-				if mark.frame == frames {
-					rows.stream.shmMark = mark
-					rows.stream.shmFile = f
-				} else {
-					_ = mark.release()
-					_ = f.Close()
-				}
-			} else {
-				_ = f.Close()
-			}
+	if rd.wal != nil && rd.pathLock != nil {
+		frames := uint32((rd.wal.end - 32) / int64(24+rd.pageSize))
+		if mark, err := rd.pathLock.acquireSHMRead(db.path, frames); err == nil {
+			rows.stream.shmMark = mark
+			rows.stream.shmLock = rd.pathLock
 		}
 	}
 	return rows, true

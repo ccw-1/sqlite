@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -202,7 +203,14 @@ func readWAL(path string, pageSize int) (*walLog, bool, error) {
 	for off := startOff; off+int64(len(frame)) <= size; off += int64(len(frame)) {
 		w.parsedFrames++
 		if _, err := f.ReadAt(frame, off); err != nil {
-			break
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				// The log was cut short under this read: the valid prefix ends here.
+				break
+			}
+			// An I/O error is not the end of the log. Treating it as one would drop
+			// committed transactions without a word.
+			f.Close()
+			return nil, false, err
 		}
 		pgno := binary.BigEndian.Uint32(frame[0:4])
 		nTruncate := binary.BigEndian.Uint32(frame[4:8])
@@ -262,5 +270,3 @@ func (w *walLog) close() {
 		w.f = nil
 	}
 }
-
-var _ = io.EOF

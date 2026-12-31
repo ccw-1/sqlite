@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -255,10 +256,14 @@ func openDatabase(path string, readOnly bool) (*DB, error) {
 		return nil, err
 	}
 	pl, lockKey := acquirePath(path)
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	var f *os.File
+	err := os.ErrPermission
 	writable := true
-	if readOnly {
-		f, err = nil, os.ErrPermission
+	if !readOnly {
+		// A read-only open must not open the file read-write first: that descriptor
+		// would be dropped without a Close, and when the garbage collector finalized it
+		// the process would lose every lock it holds on the file.
+		f, err = os.OpenFile(path, os.O_RDWR, 0)
 	}
 	if err != nil {
 		f, err = os.Open(path)
@@ -268,12 +273,14 @@ func openDatabase(path string, readOnly bool) (*DB, error) {
 		releasePath(pl, lockKey)
 		return nil, err
 	}
+	pl.ownFile(f)
 	// A hot rollback journal belongs to a writer that may still be running, so only the
 	// process that holds the exclusive lock may replay it: the C library's rule. A reader
 	// waits for the journal to go away instead of undoing a transaction that is being
 	// committed (doing that lost committed rows in the multi-process writer test).
 	if !readOnly {
 		if err := recoverJournalWithLock(path, f); err != nil && !os.IsNotExist(err) {
+			fileOwners.Delete(f)
 			f.Close()
 			releasePath(pl, lockKey)
 			return nil, err
@@ -281,6 +288,7 @@ func openDatabase(path string, readOnly bool) (*DB, error) {
 	}
 	st, err := f.Stat()
 	if err != nil {
+		fileOwners.Delete(f)
 		f.Close()
 		releasePath(pl, lockKey)
 		return nil, err
@@ -519,6 +527,7 @@ func (db *DB) Close() error {
 	db.attachedTemp = nil
 	db.attachedOrder = nil
 	db.cache.clear()
+	setHeapLimit(db, math.MaxInt64)
 	db.wal.close()
 	_ = unmapFile(db.mmapData)
 	db.mmapData = nil
@@ -533,7 +542,11 @@ func (db *DB) Close() error {
 	}
 	var err error
 	if db.closer != nil {
-		err = db.closer.Close()
+		if db.f != nil && db.pathLock != nil {
+			err = db.pathLock.closeFile(db.f)
+		} else {
+			err = db.closer.Close()
+		}
 	}
 	if db.snapRelease != nil {
 		db.snapRelease()
@@ -935,6 +948,11 @@ func (db *DB) checkCellSizes(pgno uint32, p []byte) error {
 	}
 	ncell := int(binary.BigEndian.Uint16(p[base+3 : base+5]))
 	ptr := base + 8
+	if typ == 2 || typ == 5 {
+		// An interior page's header is 12 bytes: the right-most child pointer
+		// sits before the cell pointer array.
+		ptr = base + 12
+	}
 	if ptr+2*ncell > db.usable {
 		return corruptf("page %d cell pointer array overflows", pgno)
 	}

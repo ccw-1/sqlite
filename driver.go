@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 )
 
 func init() {
@@ -141,7 +142,7 @@ func acquireShared(name string) (*sharedDB, error) {
 		db, err = Create(path, Options{})
 	case err != nil:
 		return nil, err
-	case st.Size() == 0:
+	case st.Size() == 0 && !hasLiveSidecar(path):
 		db, err = Create(path, Options{Overwrite: true})
 	default:
 		db, err = Open(path)
@@ -152,6 +153,18 @@ func acquireShared(name string) (*sharedDB, error) {
 	s := &sharedDB{db: db, path: path, refs: 1, tempPath: temp}
 	shared[path] = s
 	return s, nil
+}
+
+// hasLiveSidecar reports whether a zero-byte database file has a write-ahead log or a
+// rollback journal with content. Such a file is not empty: the log can hold the whole
+// database, and Create with Overwrite would delete it.
+func hasLiveSidecar(path string) bool {
+	for _, suffix := range []string{"-wal", "-journal"} {
+		if st, err := os.Stat(path + suffix); err == nil && st.Size() > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func releaseShared(s *sharedDB) error {
@@ -221,7 +234,7 @@ func (c *driverConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver
 	if opts.Isolation != driver.IsolationLevel(0) && opts.Isolation != driver.IsolationLevel(sql.LevelSerializable) {
 		return nil, fmt.Errorf("sqlite: unsupported isolation level %d", opts.Isolation)
 	}
-	return c.Begin()
+	return c.begin(ctx)
 }
 
 func (c *driverConn) ResetSession(context.Context) error {
@@ -258,10 +271,16 @@ func (c *driverConn) Close() error {
 }
 
 func (c *driverConn) Begin() (driver.Tx, error) {
+	return c.begin(context.Background())
+}
+
+func (c *driverConn) begin(ctx context.Context) (driver.Tx, error) {
 	if c.activeTx != nil {
 		return nil, ErrBusy
 	}
-	c.shared.mu.Lock()
+	if err := lockCtx(ctx, &c.shared.mu, true); err != nil {
+		return nil, err
+	}
 	tx, err := c.shared.db.Begin()
 	if err != nil {
 		c.shared.mu.Unlock()
@@ -299,13 +318,54 @@ func (c *driverConn) ExecContext(ctx context.Context, query string, args []drive
 		}
 		return driverResult{lastID: res.LastInsertRowid, affected: res.RowsAffected}, nil
 	}
-	c.shared.mu.Lock()
+	if err := lockCtx(ctx, &c.shared.mu, true); err != nil {
+		return nil, err
+	}
 	defer c.shared.mu.Unlock()
 	res, err := c.shared.db.ExecArgs(query, vals...)
 	if err != nil {
 		return nil, err
 	}
 	return driverResult{lastID: res.LastInsertRowid, affected: res.RowsAffected}, nil
+}
+
+// lockCtx takes mu, exclusively when write is set, and gives up when ctx is done. A
+// transaction holds the engine for its whole life, so a statement on another pooled
+// connection waits behind it; without this the wait could not be cancelled, and a
+// program that starts a query while it still holds a transaction would hang for good.
+// A context that can never be done blocks as before.
+func lockCtx(ctx context.Context, mu *sync.RWMutex, write bool) error {
+	try := mu.TryRLock
+	if write {
+		try = mu.TryLock
+	}
+	if try() {
+		return nil
+	}
+	if ctx.Done() == nil {
+		if write {
+			mu.Lock()
+		} else {
+			mu.RLock()
+		}
+		return nil
+	}
+	delay := 100 * time.Microsecond
+	for {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if try() {
+			return nil
+		}
+		if delay < 5*time.Millisecond {
+			delay *= 2
+		}
+	}
 }
 
 // rollbackToSavepoint reports a ROLLBACK TO [SAVEPOINT] statement.
@@ -329,7 +389,9 @@ func (c *driverConn) QueryContext(ctx context.Context, query string, args []driv
 	// Reads share the engine, so a program with several connections gets parallel
 	// reads. A write or an open transaction holds the lock exclusively, so a read
 	// never sees uncommitted rows.
-	c.shared.mu.RLock()
+	if err := lockCtx(ctx, &c.shared.mu, false); err != nil {
+		return nil, err
+	}
 	if c.stream {
 		rows, err := c.shared.db.QueryStream(query, vals...)
 		if err != nil {

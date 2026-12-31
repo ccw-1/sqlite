@@ -33,6 +33,25 @@ type pathLock struct {
 	shmMarks      int
 	shmSlots      map[int]int
 	shmCheckpoint bool
+	// held records which byte ranges of the database file this process has locked, and
+	// pending the descriptors of closed handles whose close waits for those locks to go.
+	// POSIX record locks belong to the process: closing any descriptor on the file drops
+	// every lock the process holds on it, including one taken through another handle.
+	// heldMu guards both.
+	heldMu  sync.Mutex
+	held    map[[2]int64]bool
+	pending []*os.File
+}
+
+// fileOwners maps each open database descriptor to the path lock of its path, so that
+// recording a lock takes no path lookup and no global mutex.
+var fileOwners sync.Map
+
+// ownFile registers f as a database descriptor of p.
+func (p *pathLock) ownFile(f *os.File) {
+	if p != nil && f != nil {
+		fileOwners.Store(f, p)
+	}
 }
 
 // addSnapshot registers a reader snapshot and returns the function that releases
@@ -270,6 +289,79 @@ func acquirePath(path string) (*pathLock, string) {
 	return p, key
 }
 
+// noteFileLock records that f's file has the byte range [start, start+length) locked
+// (held) or unlocked by this process, and returns whether the range was held before.
+// Length 0 is "to the end of the file", so unlocking it clears every range. A caller
+// notes a lock before it takes it, so a close never sees the lock as absent.
+func noteFileLock(f *os.File, start, length int64, held bool) (was bool) {
+	v, ok := fileOwners.Load(f)
+	if !ok {
+		return false
+	}
+	p := v.(*pathLock)
+	p.heldMu.Lock()
+	was = p.held[[2]int64{start, length}]
+	switch {
+	case held:
+		if p.held == nil {
+			p.held = map[[2]int64]bool{}
+		}
+		p.held[[2]int64{start, length}] = true
+	case start == 0 && length == 0:
+		clear(p.held)
+	default:
+		delete(p.held, [2]int64{start, length})
+	}
+	var closing []*os.File
+	if len(p.held) == 0 {
+		closing, p.pending = p.pending, nil
+	}
+	p.heldMu.Unlock()
+	for _, c := range closing {
+		_ = c.Close()
+	}
+	return was
+}
+
+// forgetFileLock drops the record of one byte range, for a lock whose syscall failed.
+func forgetFileLock(f *os.File, start, length int64) {
+	v, ok := fileOwners.Load(f)
+	if !ok {
+		return
+	}
+	p := v.(*pathLock)
+	p.heldMu.Lock()
+	delete(p.held, [2]int64{start, length})
+	var closing []*os.File
+	if len(p.held) == 0 {
+		closing, p.pending = p.pending, nil
+	}
+	p.heldMu.Unlock()
+	for _, c := range closing {
+		_ = c.Close()
+	}
+}
+
+// closeFile closes a handle's database descriptor. While another handle on the path holds
+// a lock, closing would drop that lock, so the close waits until no lock is held or the
+// last handle on the path is gone.
+func (p *pathLock) closeFile(f *os.File) error {
+	fileOwners.Delete(f)
+	pathLocksMu.Lock()
+	last := p.refs <= 1
+	pathLocksMu.Unlock()
+	if last {
+		return f.Close()
+	}
+	p.heldMu.Lock()
+	defer p.heldMu.Unlock()
+	if len(p.held) > 0 {
+		p.pending = append(p.pending, f)
+		return nil
+	}
+	return f.Close()
+}
+
 func releasePath(p *pathLock, key string) {
 	if p == nil {
 		return
@@ -278,7 +370,24 @@ func releasePath(p *pathLock, key string) {
 	defer pathLocksMu.Unlock()
 	p.refs--
 	if p.refs <= 0 {
+		p.heldMu.Lock()
+		for _, c := range p.pending {
+			_ = c.Close()
+		}
+		p.pending = nil
+		p.heldMu.Unlock()
 		delete(pathLocks, key)
+		// The wal-index descriptor stays open for as long as any handle on the path
+		// does, which keeps the deadman-switch byte held shared the way a C connection
+		// does, so a later opener does not truncate a live region. The last handle
+		// closes it.
+		p.shmMu.Lock()
+		if p.shmFile != nil {
+			_ = p.shmFile.Close()
+			p.shmFile = nil
+			p.shmSlots = nil
+		}
+		p.shmMu.Unlock()
 	}
 }
 

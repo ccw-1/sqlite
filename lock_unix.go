@@ -23,7 +23,11 @@ func lockFile(f *os.File, write bool) error {
 	} else {
 		lk.Type = syscall.F_RDLCK
 	}
+	was := noteFileLock(f, 0, 0, true)
 	if err := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lk); err != nil {
+		if !was {
+			forgetFileLock(f, 0, 0)
+		}
 		if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EAGAIN) {
 			return ErrLocked
 		}
@@ -46,6 +50,7 @@ func unlockFile(f *os.File) error {
 	if err := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lk); err != nil {
 		return fmt.Errorf("unlock database: %w", err)
 	}
+	noteFileLock(f, 0, 0, false)
 	return nil
 }
 
@@ -75,7 +80,11 @@ func lockFileRange(f *os.File, start, length int64, write bool) error {
 	} else {
 		lk.Type = syscall.F_RDLCK
 	}
+	was := noteFileLock(f, start, length, true)
 	if err := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lk); err != nil {
+		if !was {
+			forgetFileLock(f, start, length)
+		}
 		if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EAGAIN) {
 			return ErrLocked
 		}
@@ -92,5 +101,6 @@ func unlockFileRange(f *os.File, start, length int64) error {
 	if err := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lk); err != nil {
 		return fmt.Errorf("unlock database range: %w", err)
 	}
+	noteFileLock(f, start, length, false)
 	return nil
 }

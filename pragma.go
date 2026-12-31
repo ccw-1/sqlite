@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"runtime/debug"
 	"strconv"
 	"strings"
 )
@@ -1087,7 +1086,7 @@ func (db *DB) applyHeapLimits() {
 	if hard > 0 && hard < limit {
 		limit = hard
 	}
-	debug.SetMemoryLimit(limit)
+	setHeapLimit(db, limit)
 }
 
 func (db *DB) refreshDataVersion() {

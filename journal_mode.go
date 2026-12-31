@@ -66,18 +66,24 @@ func (db *DB) setJournalMode(value string) (string, error) {
 	db.hdr.WriteVersion = 1
 	db.hdr.ReadVersion = 1
 	db.skipHeaderRefresh = true
+	// This commit is the first one under the new mode, so it must finish its journal the
+	// way that mode says. With the old mode still set it left the journal behind, and a
+	// later open replayed it over a newer page 1.
+	db.journalMode = mode
 	tx, err := db.Begin()
 	if err != nil {
+		db.journalMode = current
 		return "", err
 	}
 	if _, err := tx.w.mutate(1); err != nil {
 		tx.Rollback()
+		db.journalMode = current
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
+		db.journalMode = current
 		return "", err
 	}
-	db.journalMode = mode
 	return mode, nil
 }
 
