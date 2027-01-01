@@ -21,9 +21,11 @@ are SQLite files, with a Go implementation that also runs on z/OS.
 
 ## Release status
 
-Version **0.1.1** is the current release. It fixes WAL tail recovery and
-corrupt interior cell bounds, and improves point query, rowid join and UPDATE
-performance. Version 0.1.0 was the first release. The engine opens and writes
+Version **0.1.2** is the current release. It fixes lost file locks when one
+handle closes, rollback journals that the C library could not roll back, hot
+journal replay, and a journal left behind after a WAL tail trim, and it removes
+two fsyncs from each WAL commit. Version 0.1.1 fixed WAL tail recovery and
+corrupt interior cell bounds. Version 0.1.0 was the first release. The engine opens and writes
 SQLite 3.54.1 files, runs the common SQL surface, and passes the package and
 race suites, vet, gofmt and the Windows build. The package suite also passes on
 z/OS against SQLite 3.48. Compatibility tests compare results with the SQLite
