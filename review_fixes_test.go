@@ -358,6 +358,9 @@ func TestDriverKeepsWALOfZeroByteFile(t *testing.T) {
 	if err := os.WriteFile(dst, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := prepareDBFile(dst); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(dst+"-wal", raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
